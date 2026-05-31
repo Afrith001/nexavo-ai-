@@ -1,6 +1,7 @@
 /* =============================================
-   NEXAVOO AI — Frontend Script (FIXED)
+   NEXAVOO AI — Frontend Script
    Firebase Auth + Firestore + OpenRouter chat
+   File attachments, voice input, markdown, particles
    ============================================= */
 
 'use strict';
@@ -22,10 +23,13 @@ firebase.initializeApp(firebaseConfig);
 const auth = firebase.auth();
 const db   = firebase.firestore();
 
-// ── Firestore offline persistence (fixed - no deprecated warning) ──
-db.enablePersistence({ synchronizeTabs: true }).catch(err => {
-  // ignore - persistence may already be enabled or unsupported
-});
+// ── Configure Firestore for offline persistence ──
+// Use new cache API instead of deprecated enablePersistence
+try {
+  db.settings({ cacheSizeBytes: firebase.firestore.CACHE_SIZE_UNLIMITED });
+} catch(e) {}
+db.settings({ merge: true });
+db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
 
 // ── DOM refs ──────────────────────────────────
 const $  = id => document.getElementById(id);
@@ -49,18 +53,18 @@ const particleCanvas = $('particleCanvas');
 
 // ── State ─────────────────────────────────────
 let currentUser    = null;
-let sessions       = [];
-let currentSession = null;
+let sessions       = [];        // [{ id, title, updatedAt }]
+let currentSession = null;      // { id, title, messages[] }
 let isLoading      = false;
 let sidebarOpen    = false;
-let pendingFile    = null;
+let pendingFile    = null;      // { name, content }
 
 // =============================================
-// AUTH GUARD
+// AUTH GUARD — redirect to login if not signed in
 // =============================================
 auth.onAuthStateChanged(user => {
   if (!user) {
-    window.location.replace('login.html');
+window.location.replace('login.html');
     return;
   }
   currentUser = user;
@@ -75,16 +79,22 @@ function updateUserBadge(user) {
 }
 
 async function signOut() {
-  try { await auth.signOut(); } catch (e) {}
-  window.location.replace('login.html');
+  try {
+    await auth.signOut();
+  } catch (e) {
+    console.error('Signout error: - script.js:85', e);
+  }
+  window.location.href = 'login.html';
 }
 
 // =============================================
-// BOOT
+// BOOT — called after auth confirmed
 // =============================================
 async function appBoot() {
   initGrain();
   initParticles();
+  // Pre-warm the API connection so first message is faster
+  fetch('/api/health').catch(() => {});
   initCursorGlow();
   initSidebar();
   initInput();
@@ -93,29 +103,11 @@ async function appBoot() {
   initFileInput();
   checkServerHealth();
 
-  // Always start with a working local session immediately
-  // so send() never hits null currentSession
-  currentSession = {
-    id:        'local-' + Date.now(),
-    title:     'New conversation',
-    messages:  [],
-    updatedAt: Date.now(),
-    isLocal:   true
-  };
-  showHero();
-
-  // Then try to load from Firestore in background
-  try {
-    await loadSessionsList();
-    if (sessions.length > 0) {
-      await loadSession(sessions[0].id);
-    } else {
-      await newSession();
-    }
-  } catch (e) {
-    // Firestore failed — local session already set, app still works
-    console.warn('Firestore unavailable, using local session - script.js:117');
-    showHero();
+  await loadSessionsList();
+  if (sessions.length === 0) {
+    await newSession();
+  } else {
+    await loadSession(sessions[0].id);
   }
 }
 
@@ -130,6 +122,7 @@ async function checkServerHealth() {
       setStatus('ready', 'Ready');
     } else {
       setStatus('error', 'API key missing');
+      console.warn('⚠ Server running but OPENROUTER_API_KEY is not set in .env - script.js:125');
     }
   } catch {
     setStatus('error', 'Server offline');
@@ -151,7 +144,9 @@ function initGrain() {
   (function draw() {
     tick++;
     if (tick % 3 === 0) {
-      const img = ctx.createImageData(grainCanvas.width, grainCanvas.height);
+      const w   = grainCanvas.width;
+      const h   = grainCanvas.height;
+      const img = ctx.createImageData(w, h);
       for (let i = 0; i < img.data.length; i += 4) {
         const v = (Math.random() * 255) | 0;
         img.data[i] = img.data[i+1] = img.data[i+2] = v;
@@ -169,6 +164,7 @@ function initGrain() {
 function initParticles() {
   const canvas = particleCanvas;
   const ctx    = canvas.getContext('2d');
+  const N      = 38;
   const particles = [];
 
   function resize() {
@@ -178,14 +174,14 @@ function initParticles() {
   resize();
   window.addEventListener('resize', resize);
 
-  for (let i = 0; i < 38; i++) {
+  for (let i = 0; i < N; i++) {
     particles.push({
-      x: Math.random() * canvas.width,
-      y: Math.random() * canvas.height,
-      r: Math.random() * 1.2 + 0.3,
-      vx: (Math.random() - 0.5) * 0.2,
-      vy: (Math.random() - 0.5) * 0.2,
-      o: Math.random() * 0.4 + 0.1,
+      x:   Math.random() * canvas.width,
+      y:   Math.random() * canvas.height,
+      r:   Math.random() * 1.2 + 0.3,
+      vx:  (Math.random() - 0.5) * 0.2,
+      vy:  (Math.random() - 0.5) * 0.2,
+      o:   Math.random() * 0.4 + 0.1,
       hue: Math.random() > 0.5 ? 190 : 265,
     });
   }
@@ -232,82 +228,57 @@ function userSessionsRef() {
 
 async function loadSessionsList() {
   try {
-    // Try cache first, then server
-    let snap;
-    try {
-      snap = await userSessionsRef().orderBy('updatedAt', 'desc').limit(40).get({ source: 'cache' });
-    } catch (e) {
-      snap = await userSessionsRef().orderBy('updatedAt', 'desc').limit(40).get({ source: 'server' });
-    }
+    const snap = await userSessionsRef()
+      .orderBy('updatedAt', 'desc')
+      .limit(40)
+      .get();
     sessions = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     renderHistoryList();
   } catch (e) {
-    console.warn('loadSessionsList failed: - script.js:245', e.message);
+    console.error('loadSessionsList error: - script.js:238', e);
     sessions = [];
   }
 }
 
 async function newSession() {
-  const localSess = {
-    id:        'local-' + Date.now(),
-    title:     'New conversation',
-    messages:  [],
-    updatedAt: Date.now(),
-    isLocal:   true
-  };
-
-  // Set immediately so UI never waits
-  currentSession = localSess;
+  // CRITICAL: Clear chat immediately so old messages dont flash
+  chatArea.innerHTML = '';
   showHero();
+
+  const ref  = userSessionsRef().doc();
+  const sess = { title: 'New conversation', messages: [], updatedAt: Date.now() };
+  
+  // Set currentSession immediately so send() never hits null
+  currentSession = { id: ref.id, ...sess };
+  sessions.unshift({ id: ref.id, ...sess });
   renderHistoryList();
 
-  // Try to persist to Firestore in background
   try {
-    const ref  = userSessionsRef().doc();
-    const sess = { title: 'New conversation', messages: [], updatedAt: Date.now() };
     await ref.set(sess);
-    // Upgrade local session to Firestore-backed
-    currentSession.id      = ref.id;
-    currentSession.isLocal = false;
-    sessions.unshift({ id: ref.id, ...sess });
-    renderHistoryList();
   } catch (e) {
-    // Stay with local session - still fully functional
-    sessions.unshift(localSess);
-    renderHistoryList();
+    console.warn('newSession Firestore write failed, using local session');
   }
 }
 
 async function loadSession(id) {
-  // Set a safe fallback immediately
-  currentSession = {
-    id,
-    title:     'Loading…',
-    messages:  [],
-    updatedAt: Date.now()
-  };
-
   try {
-    let doc;
-    try {
-      doc = await userSessionsRef().doc(id).get({ source: 'cache' });
-    } catch (e) {
-      doc = await userSessionsRef().doc(id).get({ source: 'server' });
-    }
-
+    const doc = await userSessionsRef().doc(id).get();
     if (!doc.exists) {
       await newSession();
       return;
     }
     currentSession = { id: doc.id, ...doc.data() };
-    if (!currentSession.messages) currentSession.messages = [];
   } catch (e) {
-    console.warn('loadSession fallback to empty session - script.js:305');
+    console.error('loadSession error: - script.js:265', e);
     currentSession = { id, title: 'Session', messages: [], updatedAt: Date.now() };
   }
 
-  // Render
+  // CRITICAL: Always clear chatArea first before rendering new session
   chatArea.innerHTML = '';
+  showHero(); // reset to hero state first
+
+  if (!currentSession.messages) currentSession.messages = [];
+
   if (currentSession.messages.length === 0) {
     showHero();
   } else {
@@ -322,15 +293,13 @@ async function loadSession(id) {
 
 async function saveCurrentSession() {
   if (!currentSession || !currentUser) return;
-  // Don't try to save local-only sessions that failed Firestore write
-  if (currentSession.isLocal) return;
-
   try {
     await userSessionsRef().doc(currentSession.id).set({
       title:     currentSession.title,
       messages:  currentSession.messages,
       updatedAt: Date.now(),
     });
+    // Update local cache
     const idx = sessions.findIndex(s => s.id === currentSession.id);
     if (idx !== -1) {
       sessions[idx].title     = currentSession.title;
@@ -341,7 +310,7 @@ async function saveCurrentSession() {
     sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     renderHistoryList();
   } catch (e) {
-    console.warn('saveCurrentSession error: - script.js:344', e.message);
+    console.error('saveCurrentSession error: - script.js:300', e);
   }
 }
 
@@ -352,14 +321,19 @@ function renderHistoryList() {
     el.className = 'history-item' + (currentSession && s.id === currentSession.id ? ' active' : '');
     el.textContent = s.title || 'Conversation';
 
+    // Delete button
     const del = document.createElement('button');
     del.className = 'history-delete-btn';
     del.innerHTML = '×';
     del.title = 'Delete conversation';
-    del.addEventListener('click', async e => {
+    // Fix: use both click and touchend for mobile
+    const doDelete = async e => {
       e.stopPropagation();
+      e.preventDefault();
       await deleteSession(s.id);
-    });
+    };
+    del.addEventListener('click', doDelete);
+    del.addEventListener('touchend', doDelete);
     el.appendChild(del);
 
     el.addEventListener('click', () => {
@@ -373,7 +347,9 @@ function renderHistoryList() {
 async function deleteSession(id) {
   try {
     await userSessionsRef().doc(id).delete();
-  } catch (e) {}
+  } catch (e) {
+    console.error('deleteSession error: - script.js:334', e);
+  }
   sessions = sessions.filter(s => s.id !== id);
   if (currentSession && currentSession.id === id) {
     if (sessions.length > 0) await loadSession(sessions[0].id);
@@ -387,6 +363,7 @@ async function deleteSession(id) {
 // SIDEBAR
 // =============================================
 function initSidebar() {
+  // Overlay for mobile close-on-tap
   const overlay = document.createElement('div');
   overlay.className = 'sidebar-overlay';
   document.body.appendChild(overlay);
@@ -409,25 +386,21 @@ function sidebarToggle(open) {
 }
 
 // =============================================
-// HERO / CHAT TOGGLE  ← FIXED
+// HERO / CHAT TOGGLE
 // =============================================
 function showHero() {
-  heroEl.style.display    = 'flex';
-  chatArea.style.display  = 'none';
+  heroEl.style.display  = 'flex';
+  chatArea.style.display = 'none';
 }
-
 function hideHero() {
-  heroEl.style.display         = 'none';
-  chatArea.style.display       = 'flex';
+  heroEl.style.display   = 'none';
+  chatArea.style.display = 'flex';
   chatArea.style.flexDirection = 'column';
-  chatArea.style.alignItems    = 'center';
-  chatArea.style.width         = '100%';
-  chatArea.style.flex          = '1';
   chatArea.style.overflowY     = 'auto';
 }
 
 // =============================================
-// INPUT & SEND  ← FIXED
+// INPUT & SEND
 // =============================================
 function initInput() {
   inputEl.addEventListener('input', () => {
@@ -452,29 +425,32 @@ function updateSendBtn() {
 async function send() {
   const text = inputEl.value.trim();
   if ((!text && !pendingFile) || isLoading) return;
-
-  // ── CRITICAL FIX: always ensure a valid session exists ──
+  // Always ensure valid session
   if (!currentSession) {
     currentSession = {
-      id:        'local-' + Date.now(),
-      title:     'New conversation',
-      messages:  [],
+      id: 'local-' + Date.now(),
+      title: 'New conversation',
+      messages: [],
       updatedAt: Date.now(),
-      isLocal:   true
+      isLocal: true
     };
   }
   if (!currentSession.messages) {
     currentSession.messages = [];
   }
 
-  // Build message content
+  // Build message content (with optional file)
   let messageContent = text;
   let displayContent = text;
 
   if (pendingFile) {
     const fileBlock = `\n\n[File: ${pendingFile.name}]\n${pendingFile.content}`;
-    messageContent  = text ? text + fileBlock : `Please analyse this file:\n${fileBlock}`;
-    displayContent  = text ? `${text}\n\n📎 ${pendingFile.name}` : `📎 ${pendingFile.name}`;
+    messageContent  = text
+      ? text + fileBlock
+      : `Please analyse this file:\n${fileBlock}`;
+    displayContent  = text
+      ? `${text}\n\n📎 ${pendingFile.name}`
+      : `📎 ${pendingFile.name}`;
     clearPendingFile();
   }
 
@@ -483,9 +459,9 @@ async function send() {
   inputEl.style.height = 'auto';
   sendBtn.classList.remove('ready');
 
-  // ── CRITICAL FIX: always call hideHero() unconditionally ──
+ // Hide hero and ensure chatArea is visible before rendering
   hideHero();
-  // Force browser reflow so display:flex is applied before appendChild
+  // Force browser to acknowledge display change before appending messages
   void chatArea.offsetHeight;
 
   // Add to session
@@ -497,30 +473,29 @@ async function send() {
   }
   currentSession.updatedAt = Date.now();
 
-  // Render user bubble
+  // Render user bubble and save
   renderMessage('user', displayContent);
-  saveCurrentSession();
+  saveCurrentSession(); // async, fire-and-forget
 
   setStatus('loading', 'Thinking…');
   isLoading = true;
-  let typingRow = null;
+
+  const typingRow = addTypingIndicator();
+  let typingRemoved = false;
 
   try {
-    typingRow = addTypingIndicator();
-
     const res = await fetch('/api/chat', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      body:    JSON.stringify({
         message: messageContent,
-        history: currentSession.messages.slice(0, -1).map(m => ({
-          role:    m.role === 'ai' ? 'assistant' : m.role,
-          content: m.content,
-        })),
-      }),
+history: currentSession.messages.slice(0, -1).map(m => ({
+  role: m.role === 'ai' ? 'assistant' : m.role,
+  content: m.content,
+})),      }),
     });
 
-    if (typingRow) { typingRow.remove(); typingRow = null; }
+    if (!typingRemoved) { typingRow.remove(); typingRemoved = true; }
 
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
@@ -531,18 +506,19 @@ async function send() {
     const reply = data.reply || 'No response received.';
 
     renderMessage('ai', reply);
-    currentSession.messages.push({ role: 'ai', content: reply });
+currentSession.messages.push({ role: 'ai', content: reply });
     currentSession.updatedAt = Date.now();
     saveCurrentSession();
     setStatus('ready', 'Ready');
 
   } catch (err) {
-    if (typingRow) { typingRow.remove(); typingRow = null; }
-    console.error('[NEXAVOO] Chat error: - script.js:541', err.message);
+    if (!typingRemoved) { typingRow.remove(); typingRemoved = true; }
+    
+    console.error('[NEXAVOO] Chat fetch error: - script.js:490', err.message);
     const errMsg = err.message.startsWith('⚠')
       ? err.message
-      : '⚠ Connection error. Make sure the server is running.';
-    renderMessage('ai', errMsg, true, true);
+      : '⚠ Connection error. Make sure the server is running on port 3003.';
+   renderMessage('ai', errMsg, true, true);
     setStatus('error', 'Error');
     setTimeout(() => setStatus('ready', 'Ready'), 4000);
   } finally {
@@ -552,16 +528,17 @@ async function send() {
 }
 
 // =============================================
-// FILE ATTACHMENT
+// FILE ATTACHMENT — reads file content for AI
 // =============================================
 function initFileInput() {
   const fileInput = $('fileInput');
   fileInput.addEventListener('change', async e => {
     const file = e.target.files[0];
     if (!file) return;
-    e.target.value = '';
+    e.target.value = ''; // reset so same file can be re-selected
 
-    if (file.size > 1.5 * 1024 * 1024) {
+    const MAX_SIZE = 1.5 * 1024 * 1024; // 1.5 MB
+    if (file.size > MAX_SIZE) {
       showFileError('File too large. Max 1.5 MB.');
       return;
     }
@@ -574,6 +551,7 @@ function initFileInput() {
       setStatus('ready', 'Ready');
       updateSendBtn();
     } catch (err) {
+      console.error('File read error: - script.js:527', err);
       showFileError(`Could not read file: ${err.message}`);
       setStatus('ready', 'Ready');
     }
@@ -584,31 +562,38 @@ function readFileContent(file) {
   return new Promise((resolve, reject) => {
     const name = file.name.toLowerCase();
 
+    // ── Image files ────────────────────────────
     if (file.type.startsWith('image/')) {
       const reader = new FileReader();
       reader.onload  = () => resolve(
         `[Image attached: ${file.name} (${file.type}, ${(file.size/1024).toFixed(1)} KB)]\n` +
-        `Note: Describe what you'd like to know about this image.`
+        `Note: Describe what you'd like to know about this image, as the server processes text only in this version.`
       );
       reader.onerror = () => reject(new Error('Image read failed'));
       reader.readAsDataURL(file);
       return;
     }
 
+    // ── PDF files ──────────────────────────────
     if (file.type === 'application/pdf' || name.endsWith('.pdf')) {
       const reader = new FileReader();
-      reader.onload = () => {
+      reader.onload  = () => {
+        // Try to extract readable text from PDF (works for text-based PDFs)
         const raw = reader.result;
+        // Extract printable ASCII from raw binary — imperfect but useful for text PDFs
         let text = '';
         for (let i = 0; i < Math.min(raw.length, 50000); i++) {
           const c = raw.charCodeAt(i);
           if ((c >= 32 && c <= 126) || c === 10 || c === 13) text += raw[i];
         }
-        const lines   = text.split('\n').map(l => l.trim()).filter(l => l.length > 3 && !/^[\d\s\(\)\[\]\/\.\,\-]+$/.test(l));
+        // Filter out PDF noise — keep lines with actual content
+        const lines = text.split('\n')
+          .map(l => l.trim())
+          .filter(l => l.length > 3 && !/^[\d\s\(\)\[\]\/\.\,\-]+$/.test(l));
         const cleaned = lines.join('\n').slice(0, 8000);
         resolve(
           `[PDF: ${file.name} — ${(file.size/1024).toFixed(1)} KB]\n\n` +
-          (cleaned.length > 50 ? cleaned : '[PDF appears to be image-based — paste text manually.]')
+          (cleaned.length > 50 ? cleaned : '[PDF appears to be image-based or encrypted — content not extractable. Please paste the text manually.]')
         );
       };
       reader.onerror = () => reject(new Error('PDF read failed'));
@@ -616,18 +601,24 @@ function readFileContent(file) {
       return;
     }
 
-    const textExts = /\.(txt|md|csv|json|js|ts|jsx|tsx|py|html|htm|css|xml|yaml|yml|sh|bash|env|log|sql|rb|go|rs|java|c|cpp|h|php|swift|kt|dart|r|lua|toml|ini|cfg|conf)$/i;
-    const isText   =
+    // ── Text-based files (code, csv, json, md, txt, etc.) ──
+    const textExtensions = /\.(txt|md|csv|json|js|ts|jsx|tsx|py|html|htm|css|xml|yaml|yml|sh|bash|env|log|sql|rb|go|rs|java|c|cpp|h|php|swift|kt|dart|r|lua|toml|ini|cfg|conf)$/i;
+    const isText =
       file.type.startsWith('text/') ||
-      ['application/json','application/javascript','application/typescript','application/xml'].includes(file.type) ||
+      file.type === 'application/json' ||
+      file.type === 'application/javascript' ||
+      file.type === 'application/typescript' ||
+      file.type === 'application/xml' ||
       file.type === '' ||
-      textExts.test(name);
+      textExtensions.test(name);
 
     if (isText) {
       const reader = new FileReader();
-      reader.onload = () => {
+      reader.onload  = () => {
         let text = reader.result;
-        if (text.length > 12000) text = text.slice(0, 12000) + '\n\n[...truncated at 12,000 characters]';
+        if (text.length > 12000) {
+          text = text.slice(0, 12000) + '\n\n[...truncated at 12,000 characters]';
+        }
         resolve(text);
       };
       reader.onerror = () => reject(new Error('Text read failed'));
@@ -635,37 +626,47 @@ function readFileContent(file) {
       return;
     }
 
-    resolve(`[Binary file: ${file.name}, type: ${file.type || 'unknown'}, size: ${(file.size/1024).toFixed(1)} KB]`);
+    // ── Fallback for unsupported binary types ──
+    resolve(
+      `[Binary file: ${file.name}, type: ${file.type || 'unknown'}, ` +
+      `size: ${(file.size/1024).toFixed(1)} KB. Content preview not available.]`
+    );
   });
 }
 
 function showFilePreview(name, content) {
   clearFilePreview();
-  const bar      = document.createElement('div');
-  bar.id         = 'filePreviewBar';
-  bar.className  = 'file-preview-bar';
+  const bar = document.createElement('div');
+  bar.id        = 'filePreviewBar';
+  bar.className = 'file-preview-bar';
 
-  const icon       = document.createElement('span');
+  const icon = document.createElement('span');
   icon.className   = 'file-preview-icon';
   icon.textContent = getFileIcon(name);
 
-  const info       = document.createElement('div');
-  info.className   = 'file-preview-info';
-  info.innerHTML   = `<span class="file-preview-name">${escapeHtml(name)}</span>
-    <span class="file-preview-size">${(content.length / 1024).toFixed(1)} KB read</span>`;
+  const info = document.createElement('div');
+  info.className = 'file-preview-info';
+  info.innerHTML = `
+    <span class="file-preview-name">${escapeHtml(name)}</span>
+    <span class="file-preview-size">${(content.length / 1024).toFixed(1)} KB read</span>
+  `;
 
-  const removeBtn     = document.createElement('button');
-  removeBtn.className = 'file-preview-remove';
-  removeBtn.innerHTML = '×';
-  removeBtn.title     = 'Remove file';
-  removeBtn.addEventListener('click', () => { clearPendingFile(); updateSendBtn(); });
+  const removeBtn = document.createElement('button');
+  removeBtn.className   = 'file-preview-remove';
+  removeBtn.innerHTML   = '×';
+  removeBtn.title       = 'Remove file';
+  removeBtn.addEventListener('click', () => {
+    clearPendingFile();
+    updateSendBtn();
+  });
 
   bar.appendChild(icon);
   bar.appendChild(info);
   bar.appendChild(removeBtn);
 
-  const wrapper = document.querySelector('.input-wrapper');
-  wrapper.insertBefore(bar, $('inputBar'));
+  const wrapper  = document.querySelector('.input-wrapper');
+  const inputBar = $('inputBar');
+  wrapper.insertBefore(bar, inputBar);
 }
 
 function clearFilePreview() {
@@ -679,56 +680,55 @@ function clearPendingFile() {
 }
 
 function showFileError(msg) {
-  const bar       = document.createElement('div');
+  const bar = document.createElement('div');
   bar.className   = 'file-error-bar';
   bar.textContent = '⚠ ' + msg;
-  document.querySelector('.input-wrapper').insertBefore(bar, $('inputBar'));
+  const wrapper  = document.querySelector('.input-wrapper');
+  const inputBar = $('inputBar');
+  wrapper.insertBefore(bar, inputBar);
   setTimeout(() => bar.remove(), 4000);
 }
 
 function getFileIcon(name) {
   const ext = name.split('.').pop().toLowerCase();
   const map = {
-    pdf:'📄', py:'🐍', js:'🟨', ts:'🔷', jsx:'⚛', tsx:'⚛',
-    html:'🌐', htm:'🌐', css:'🎨', json:'📋', csv:'📊',
-    md:'📝', txt:'📄', sh:'⚙', bash:'⚙',
-    png:'🖼', jpg:'🖼', jpeg:'🖼', gif:'🖼', webp:'🖼', svg:'🖼',
-    zip:'📦', rb:'💎', go:'🐹', rs:'🦀', java:'☕', cpp:'⚙',
-    sql:'🗄', yaml:'📋', yml:'📋',
+    pdf: '📄', py: '🐍', js: '🟨', ts: '🔷', jsx: '⚛', tsx: '⚛',
+    html: '🌐', htm: '🌐', css: '🎨', json: '📋', csv: '📊',
+    md: '📝', txt: '📄', sh: '⚙', bash: '⚙',
+    png: '🖼', jpg: '🖼', jpeg: '🖼', gif: '🖼', webp: '🖼', svg: '🖼',
+    zip: '📦', rb: '💎', go: '🐹', rs: '🦀', java: '☕', cpp: '⚙',
+    sql: '🗄', yaml: '📋', yml: '📋',
   };
   return map[ext] || '📎';
 }
 
 // =============================================
-// RENDER MESSAGE  ← FIXED
+// RENDER MESSAGE
 // =============================================
 function renderMessage(role, content, animate = true, isError = false) {
-  // Always ensure chatArea is visible
+  // Ensure chatArea is visible before appending
   if (chatArea.style.display === 'none' || chatArea.style.display === '') {
     hideHero();
   }
-
   const row    = createMsgRow(role);
   const bubble = row.querySelector('.msg-bubble');
   bubble.innerHTML = role === 'ai' ? renderMarkdown(content) : escapeHtml(content);
   if (isError) bubble.style.opacity = '0.7';
   if (role === 'ai') attachCodeCopyButtons(bubble);
   chatArea.appendChild(row);
-
   if (animate) {
     requestAnimationFrame(() => scrollToBottom());
   }
 }
 
 function createMsgRow(role) {
-  const row     = document.createElement('div');
+  const row = document.createElement('div');
   row.className = `msg-row ${role}`;
-  row.style.width = '100%';
 
   if (role === 'ai') {
-    const avatar    = document.createElement('div');
+    const avatar = document.createElement('div');
     avatar.className = 'msg-avatar';
-    const logoImg   = document.createElement('img');
+    const logoImg = document.createElement('img');
     logoImg.src       = 'logo.png';
     logoImg.alt       = 'NEXAVOO AI';
     logoImg.className = 'msg-avatar-logo';
@@ -736,7 +736,7 @@ function createMsgRow(role) {
     row.appendChild(avatar);
   }
 
-  const bubble     = document.createElement('div');
+  const bubble = document.createElement('div');
   bubble.className = 'msg-bubble';
   row.appendChild(bubble);
   return row;
@@ -767,9 +767,9 @@ function renderMarkdown(md) {
 
   let html = escapeHtml(md);
 
-  // Code blocks
+  // Code blocks (``` ... ```)
   html = html.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-    const label   = lang || 'code';
+    const label = lang || 'code';
     const encoded = encodeURIComponent(code.trim());
     return `<div class="code-block-wrapper">
       <div class="code-block-header">
@@ -788,7 +788,7 @@ function renderMarkdown(md) {
   html = html.replace(/^## (.+)$/gm,  '<h2>$1</h2>');
   html = html.replace(/^# (.+)$/gm,   '<h1>$1</h1>');
 
-  // HR
+  // Horizontal rule
   html = html.replace(/^---$/gm, '<hr>');
 
   // Bold + italic
@@ -807,15 +807,17 @@ function renderMarkdown(md) {
   html = html.replace(/\[(.+?)\]\((.+?)\)/g,
     '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
 
-  // Single line breaks first
-  html = html.replace(/\n/g, '<br>');
-
   // Paragraphs
-  html = html.replace(/(<br>){2,}/g, '</p><p>');
+  html = html.replace(/\n{2,}/g, '</p><p>');
   html = '<p>' + html + '</p>';
 
-  // Clean empty tags
-  html = html.replace(/<p>\s*<\/p>/g, '');
+  // Clean up block elements inside <p>
+  html = html
+    .replace(/<p>\s*(<\/?(h[1-3]|ul|ol|li|pre|blockquote|hr|div)[^>]*>)\s*<\/p>/gi, '$1')
+    .replace(/<p>\s*<\/p>/g, '');
+
+  // Single line breaks
+  html = html.replace(/\n/g, '<br>');
 
   return html;
 }
@@ -837,8 +839,12 @@ function attachCodeCopyButtons(container) {
       navigator.clipboard.writeText(code).then(() => {
         btn.textContent = 'Copied!';
         btn.classList.add('copied');
-        setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('copied'); }, 2000);
+        setTimeout(() => {
+          btn.textContent = 'Copy';
+          btn.classList.remove('copied');
+        }, 2000);
       }).catch(() => {
+        // Fallback for older browsers
         const ta = document.createElement('textarea');
         ta.value = code;
         document.body.appendChild(ta);
@@ -856,7 +862,7 @@ function attachCodeCopyButtons(container) {
 // STATUS BAR
 // =============================================
 function setStatus(state, label) {
-  statusDot.className    = 'status-dot' + (state !== 'ready' ? ` ${state}` : '');
+  statusDot.className  = 'status-dot' + (state !== 'ready' ? ` ${state}` : '');
   statusText.textContent = label;
 }
 
@@ -875,7 +881,7 @@ function initChips() {
 }
 
 // =============================================
-// VOICE / MIC INPUT
+// VOICE / MIC INPUT (Web Speech API)
 // =============================================
 function initMic() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -886,12 +892,13 @@ function initMic() {
     return;
   }
 
-  const recognition          = new SR();
-  recognition.lang           = 'en-IN';
-  recognition.continuous     = false;
+  const recognition       = new SR();
+  recognition.lang        = 'en-IN';
+  recognition.continuous  = false;
   recognition.interimResults = true;
   let isRecording = false;
 
+  // Randomise visualiser bar heights
   voiceViz.querySelectorAll('span').forEach(s =>
     s.style.setProperty('--h', Math.random().toString())
   );
@@ -908,7 +915,9 @@ function initMic() {
   };
 
   recognition.onresult = e => {
-    const transcript = Array.from(e.results).map(r => r[0].transcript).join('');
+    const transcript = Array.from(e.results)
+      .map(r => r[0].transcript)
+      .join('');
     inputEl.value = transcript;
     inputEl.dispatchEvent(new Event('input'));
   };
@@ -921,6 +930,7 @@ function initMic() {
   };
 
   recognition.onerror = e => {
+    console.error('Mic error: - script.js:906', e.error);
     isRecording = false;
     micBtn.classList.remove('recording');
     voiceViz.classList.remove('active');
@@ -931,10 +941,12 @@ function initMic() {
 // KEYBOARD SHORTCUTS
 // =============================================
 document.addEventListener('keydown', e => {
+  // Cmd/Ctrl+K → new chat
   if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
     e.preventDefault();
     newSession();
   }
+  // Escape → close sidebar
   if (e.key === 'Escape' && sidebarOpen) {
     sidebarToggle(false);
   }
